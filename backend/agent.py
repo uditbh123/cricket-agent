@@ -2,19 +2,12 @@ import sys
 import os
 import json
 
-# ── Path Setup ───────────────────────────────────────────────
-# Makes sure Python can find other backend files like knowledge_manager.py
-# regardless of where the server is started from
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(BASE_DIR)
 
-# ── Environment Variables ────────────────────────────────────
-# Loads GROQ_API_KEY from backend/.env file
-# Never hardcode API keys in source code
 from dotenv import load_dotenv
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-# ── Imports ──────────────────────────────────────────────────
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
@@ -23,42 +16,28 @@ from langchain_community.retrievers import BM25Retriever
 
 from knowledge_manager import extract_topics_from_question, add_topics_to_db
 
-# ── Database Path ────────────────────────────────────────────
-# Always use absolute path so it works from any working directory
 DB_DIR = os.path.join(BASE_DIR, "cricket_db")
 
 # ════════════════════════════════════════════════════════════
 # STARTUP — Load Everything Once
 # ════════════════════════════════════════════════════════════
-# These objects are expensive to create (seconds each).
-# We create them ONCE when the server starts and reuse them
-# for every request. This is why responses are fast.
-# Without caching, every request would take 10+ extra seconds
-# just to load models.
 
 print("Loading embedding model...")
-# HuggingFace's all-MiniLM-L6-v2 converts text into 384-dimensional vectors.
-# Similar meaning = similar vectors = similar numbers.
-# This is what makes semantic search work — "little master" finds
-# Sachin Tendulkar chunks even without exact keyword match.
+# all-MiniLM-L6-v2 converts text into 384-dimensional vectors.
+# Similar meaning = similar vectors = semantic search works.
 # First run downloads ~90MB, subsequent runs load from cache.
 _embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
 print("Connecting to ChromaDB...")
-# ChromaDB is our vector database — stores all Wikipedia chunks
-# along with their embeddings for fast similarity search.
-# persist_directory means data survives server restarts.
 _vectorstore = Chroma(
     persist_directory=DB_DIR,
     embedding_function=_embeddings
 )
 
 print("Loading LLM (Groq - Qwen 3.6 27B)...")
-# ChatGroq connects to Groq's cloud API.
-# qwen/qwen3.6-27b = 27 billion parameter model by Alibaba's Qwen team.
-# Replacement for llama-3.3-70b-versatile (deprecated August 2026).
-# temperature=0.1 = more focused/deterministic, better for factual Q&A.
-# max_tokens=1024 = maximum length of each response.
+# qwen/qwen3.6-27b — replacement for llama-3.3-70b-versatile (deprecated Aug 2026).
+# max_tokens=4096 — Qwen's <think> blocks are large, 1024 cut them off mid-thought
+# causing JSON parse failures in rerank_docs and validate_context.
 _llm = ChatGroq(
     model="qwen/qwen3.6-27b",
     temperature=0.1,
@@ -68,42 +47,53 @@ _llm = ChatGroq(
 print("Building BM25 index...")
 
 
-# ── BM25 Helper Functions ────────────────────────────────────
+# ════════════════════════════════════════════════════════════
+# INTERNAL HELPERS
+# ════════════════════════════════════════════════════════════
+
+def _strip_think(response: str) -> str:
+    """
+    Strip Qwen 3.6 reasoning blocks from LLM responses.
+
+    Qwen wraps internal reasoning in <think>...</think> before answering.
+    Must be removed before JSON parsing — the think block contains
+    natural language that breaks json.loads().
+
+    Called in rerank_docs, validate_context, and _expand_query.
+    The streaming filter in main.py handles the answer stream separately.
+    """
+    if "</think>" in response:
+        return response.split("</think>", 1)[-1].strip()
+    return response.strip()
+
 
 def _build_bm25() -> BM25Retriever:
     """
-    Build a BM25 keyword search index from all documents in ChromaDB.
+    Build BM25 keyword search index from all ChromaDB documents.
 
-    BM25 (Best Match 25) is the same algorithm used by search engines
-    like Elasticsearch and early Google. It finds documents containing
-    the exact keywords from the query, ranked by term frequency.
+    BM25 finds documents containing exact keywords from the query.
+    Complements vector search which finds semantic similarity.
 
-    Why we need both vector search AND BM25:
-    - Vector search: finds semantically similar content
-      "who is the little master" → finds Sachin chunks (understands meaning)
-    - BM25: finds exact keyword matches
-      "Muralitharan 800 wickets" → finds chunks with those exact words
-
-    Combining both gives much better retrieval than either alone.
+    Why both:
+    - Vector: "little master" → Sachin Tendulkar (understands meaning)
+    - BM25: "Muralitharan 800 wickets" → exact keyword match
     """
     raw = _vectorstore.get()
     all_docs = [
         Document(page_content=text)
         for text in raw["documents"]
-        if text and len(text.strip()) > 10  # skip empty/tiny chunks
+        if text and len(text.strip()) > 10
     ]
     retriever = BM25Retriever.from_documents(all_docs)
-    retriever.k = 10  # return top 10 keyword matches
+    retriever.k = 10
     return retriever
 
 
 def _refresh_bm25() -> None:
     """
-    Rebuild the BM25 index after new documents are added to ChromaDB.
-
-    Called only when ensure_knowledge() adds new Wikipedia articles.
-    Without this refresh, newly added articles would be invisible
-    to BM25 search (vector search updates automatically, BM25 doesn't).
+    Rebuild BM25 index after new documents are added to ChromaDB.
+    Vector search updates automatically — BM25 requires manual rebuild.
+    Called only when ensure_knowledge() adds new articles.
     """
     global _bm25_retriever
     print("Refreshing BM25 index with new documents...")
@@ -111,10 +101,65 @@ def _refresh_bm25() -> None:
     print("BM25 index updated.")
 
 
+def _expand_query(question: str, history_text: str = "") -> str:
+    """
+    Expand abbreviations and resolve vague references in the search query.
+
+    Problem this solves:
+    The embedding model (all-MiniLM-L6-v2) doesn't know that "NPL" means
+    "Nepal Premier League". It sees "NPL" and returns IPL chunks because
+    "premier league" and "first season" match more strongly than the acronym.
+
+    Solution: Ask the LLM to expand the query before retrieval.
+    "who won NPL first season" → "Nepal Premier League first season winner"
+
+    Also resolves follow-up pronouns:
+    "who won it?" (after NPL discussion) → "Nepal Premier League winner"
+
+    Falls back to original question if LLM call fails — always safe.
+    """
+    history_section = f"Recent conversation:\n{history_text}\n" if history_text else ""
+
+    prompt = f"""Convert this cricket question into a better search query for a vector database.
+Expand abbreviations and resolve pronouns using conversation history.
+
+Common expansions:
+- NPL → Nepal Premier League
+- IPL → Indian Premier League
+- PSL → Pakistan Super League
+- BBL → Big Bash League
+- CPL → Caribbean Premier League
+- T20 WC → ICC T20 World Cup
+- WTC → World Test Championship
+
+Rules:
+- Keep it under 15 words
+- Add relevant keywords (winner, champion, record, etc.)
+- Resolve "it", "they", "him", "this league" using conversation history
+- Return ONLY the expanded query, nothing else, no punctuation at end
+
+{history_section}Question: {question}
+Expanded query:"""
+
+    try:
+        raw = _llm.invoke(prompt)
+        response = _strip_think(raw.content if hasattr(raw, "content") else str(raw))
+        # Take first line only — ignore any extra output
+        expanded = response.strip().split("\n")[0].strip()
+        if expanded and len(expanded) < 200:
+            print(f"Expanded query: {expanded}")
+            return expanded
+    except Exception as e:
+        print(f"Query expansion failed, using original: {e}")
+
+    return question
+
+
 # Build initial BM25 index at startup
 _bm25_retriever = _build_bm25()
 
 print("All components ready. Server is accepting requests.")
+
 
 # ════════════════════════════════════════════════════════════
 # PUBLIC API — Functions used by main.py
@@ -132,15 +177,10 @@ def get_vectorstore() -> Chroma:
 
 def format_docs(docs: list) -> str:
     """
-    Convert a list of Document objects into a single formatted string
-    that gets sent to the LLM as context.
+    Deduplicate and format retrieved chunks into a single context string.
 
-    Deduplication is important because hybrid search (vector + BM25)
-    often returns the same chunk twice. Sending duplicates wastes
-    tokens and can confuse the LLM.
-
-    Chunks are separated by '---' so the LLM can distinguish
-    where one chunk ends and another begins.
+    Deduplication matters because hybrid search (vector + BM25) often
+    returns the same chunk from both retrievers.
     """
     seen = set()
     unique = []
@@ -154,29 +194,18 @@ def format_docs(docs: list) -> str:
 
 def rerank_docs(question: str, docs: list) -> list:
     """
-    Use the LLM to rerank retrieved chunks by relevance.
+    Use LLM to rerank retrieved chunks by relevance.
 
-    This is a two-stage retrieval pattern used in production RAG:
+    Two-stage retrieval:
+    Stage 1 — fast retrieval (embedding model, imperfect)
+    Stage 2 — accurate reranking (LLM reads chunks, picks best 8)
 
-    Stage 1 — Retrieval (fast, imperfect):
-        Embedding model finds 12 roughly relevant chunks in milliseconds.
-        Fast but sometimes returns wrong chunks (e.g. Terry Alderman
-        when asking about most Test wickets).
-
-    Stage 2 — Reranking (slower, accurate):
-        LLM reads all 12 chunks and picks the most relevant ones.
-        Much more accurate because LLM truly understands meaning.
-        Only adds ~0.5s since Groq 70b runs at 280 tokens/second.
-
-    This fixes retrieval errors that the embedding model can't catch —
-    like returning Anderson chunks instead of Muralitharan chunks
-    for "most Test wickets" questions.
+    Fixes cases where embedding model retrieves wrong chunks —
+    e.g. Terry Alderman chunks when asking about most Test wickets.
     """
     if not docs:
         return docs
 
-    # Show only first 300 chars of each chunk to keep reranking prompt short
-    # Full content will be sent in the answer prompt — this is just for ranking
     chunks_text = ""
     for i, doc in enumerate(docs):
         chunks_text += f"\nChunk {i+1}:\n{doc.page_content[:300]}\n"
@@ -197,90 +226,65 @@ JSON array:"""
 
     try:
         raw = _llm.invoke(rerank_prompt)
-        response = raw.content if hasattr(raw, "content") else str(raw)
+        response = _strip_think(raw.content if hasattr(raw, "content") else str(raw))
 
-
-        # Strip Qwen think block BEFORE any JSON extraction
-        if "</think>" in response:
-            response = response.split("</think>", 1)[-1].strip()
-
-        # Extract the JSON array from response
         start = response.find("[")
         end = response.rfind("]") + 1
 
         if start != -1 and end > start:
             indices = json.loads(response[start:end])
 
-            # Reorder docs according to LLM ranking
             reranked = []
             seen_indices = set()
             for idx in indices:
-                # Validate index is a real chunk number
                 if isinstance(idx, int) and 1 <= idx <= len(docs):
                     if idx not in seen_indices:
                         reranked.append(docs[idx - 1])
                         seen_indices.add(idx)
 
-            # Append any remaining docs not included in LLM ranking
-            # (safety net — ensures we don't lose relevant chunks)
+            # Safety net — append anything LLM didn't rank
             for i, doc in enumerate(docs):
                 if (i + 1) not in seen_indices:
                     reranked.append(doc)
 
             print(f"Reranked: {len(reranked)} chunks returned")
-            # Return top 8 after reranking — higher quality than top 12 unranked
             return reranked[:8]
 
     except Exception as e:
         print(f"Reranking failed, using original order: {e}")
 
-    # If reranking fails for any reason, return original docs unchanged
     return docs
 
 
 def hybrid_retrieve(question: str, history_text: str = "") -> list:
     """
-    Retrieve relevant chunks using both vector search and BM25.
+    Retrieve relevant chunks using vector search + BM25.
 
-    Two-retriever approach:
-    1. Vector retriever — semantic similarity via ChromaDB
-       Converts question to embedding, finds closest chunk embeddings
-       Good for: conceptual questions, nicknames, paraphrased queries
+    Uses _expand_query to resolve abbreviations and pronouns before
+    searching — fixes cases like "NPL" returning IPL chunks because
+    the embedding model doesn't know the acronym.
 
-    2. BM25 retriever — keyword matching
-       Finds chunks containing the exact words from the question
-       Good for: proper names, statistics, specific terminology
-
-    Results from both are combined and deduplicated, giving us
-    the benefits of both approaches.
-
-    history_text parameter:
-    Used for follow-up questions. If user asks "who won the first season?"
-    after discussing Nepal Premier League, we use the history to build
-    a better search query so we search for NPL, not IPL.
+    Vector search: semantic similarity (finds meaning)
+    BM25: keyword matching (finds exact terms)
+    Combined: best of both approaches.
     """
-    # Use last user message from history as context for vague follow-ups
-    # But keep it short — too much history makes retrieval noisy
-    if history_text:
-        # Take only the last 2 lines of history to avoid noise
-        last_lines = history_text.strip().split("\n")[-2:]
-        context = " ".join(last_lines)
-        search_query = f"{context} {question}".strip()
-    else:
-        search_query = question
+    # Expand query — resolves abbreviations and follow-up references
+    # before the embedding model converts it to a vector.
+    # "who won NPL?" → "Nepal Premier League season winner"
+    search_query = _expand_query(question, history_text)
 
     print(f"Retrieval query: {search_query[:100]}")
 
-    # Vector search — semantic similarity
+    # Vector search
     vector_retriever = _vectorstore.as_retriever(
-        search_kwargs={"k": 10}  # fetch top 10 semantically similar chunks
+        search_kwargs={"k": 10}
     )
     vector_docs = vector_retriever.invoke(search_query)
 
-    # BM25 search — keyword matching
+    # BM25 keyword search
     bm25_docs = _bm25_retriever.invoke(search_query)
 
-    # Combine results, deduplicate, preserve order (vector first)
+    # Combine and deduplicate — vector results first (higher quality)
     seen = set()
     combined = []
     for doc in vector_docs + bm25_docs:
@@ -290,8 +294,6 @@ def hybrid_retrieve(question: str, history_text: str = "") -> list:
             combined.append(doc)
 
     print(f"Retrieved {len(combined)} unique chunks before reranking")
-
-    # Return top 12 — rerank_docs will trim this to top 8 most relevant
     return combined[:12]
 
 
@@ -299,22 +301,15 @@ def ensure_knowledge(question: str, history_text: str = "") -> None:
     """
     Dynamically fetch Wikipedia knowledge for topics in the question.
 
-    This is what makes the knowledge base self-maintaining:
-    - First time: "Who is Jasprit Bumrah?" → fetches Wikipedia → adds to DB
-    - Second time: already in DB → skips fetch instantly
-    - BM25 index is rebuilt only when new docs are actually added
+    Self-maintaining knowledge base:
+    - First time asking about a topic → fetches Wikipedia → stores permanently
+    - Subsequent asks → already in DB → skips instantly
+    - BM25 rebuilt only when new docs actually added
 
-    history_text helps resolve follow-up questions correctly:
-    "who won the first season?" after NPL discussion
-    → LLM extracts "Nepal Premier League", not "Indian Premier League"
-
-    The function is intentionally fault-tolerant — if Wikipedia fetch
-    fails, the agent still answers from existing knowledge.
+    Fault-tolerant — if Wikipedia is slow or down, answers from existing DB.
     """
     global _bm25_retriever
 
-    # Ask LLM to extract Wikipedia search topics from the question
-    # This handles nicknames, slang, vague references — anything
     topics = extract_topics_from_question(question, _llm, history_text)
 
     if not topics:
@@ -326,8 +321,6 @@ def ensure_knowledge(question: str, history_text: str = "") -> None:
 
     if result["added"]:
         print(f"Newly added to DB: {result['added']}")
-        # Rebuild BM25 so new articles are searchable via keyword matching
-        # Vector search updates automatically — BM25 requires manual rebuild
         _refresh_bm25()
 
     if result["skipped"]:
@@ -339,19 +332,14 @@ def ensure_knowledge(question: str, history_text: str = "") -> None:
 
 def validate_context(question: str, context: str) -> dict:
     """
-    Validation node — checks if retrieved context is sufficient
-    to answer the question before sending to the answer LLM.
+    Check if retrieved context is sufficient to answer the question.
 
-    Prevents hallucination by catching weak context early.
-    Instead of the LLM guessing from irrelevant chunks,
-    it honestly says it doesn't know.
+    Hallucination prevention — catches weak context before the LLM
+    tries to answer from irrelevant chunks.
 
-    Returns:
-        is_sufficient: bool — whether to proceed with answering
-        confidence: str — HIGH, MEDIUM, or LOW
-        reason: str — one line explanation (for terminal debugging)
+    HIGH / MEDIUM → proceed to answer
+    LOW → return honest "I don't know"
     """
-
     validation_prompt = f"""You are a fact-checking assistant.
 Determine if the provided context contains enough information 
 to answer the question accurately.
@@ -373,14 +361,8 @@ JSON:"""
 
     try:
         raw = _llm.invoke(validation_prompt)
-        response = raw.content if hasattr(raw, "content") else str(raw)
+        response = _strip_think(raw.content if hasattr(raw, "content") else str(raw))
 
-        # Strip Qwen think block BEFORE any JSON extraction
-        if "</think>" in response:
-            response = response.split("</think>", 1)[-1].strip()
-        
-
-        # Extract JSON object
         start = response.find("{")
         end = response.rfind("}") + 1
 
@@ -398,8 +380,6 @@ JSON:"""
             }
 
     except Exception as e:
-        # If validation itself errors, default to proceeding
-        # Better to attempt an answer than block on a validation bug
         print(f"Validation error (defaulting to proceed): {e}")
 
     return {
