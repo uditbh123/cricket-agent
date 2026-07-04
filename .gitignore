@@ -44,3 +44,5 @@ backend/.env
 # Graphify
 graphify-out/
 .graphifyignore
+
+docker-compose.yml
