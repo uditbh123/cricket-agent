@@ -45,4 +45,7 @@ backend/.env
 graphify-out/
 .graphifyignore
 
-docker-compose.yml
+# Cricsheet raw data — download separately from cricsheet.org
+scripts/cricsheet_data/
+
+scripts/.env

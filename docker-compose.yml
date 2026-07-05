@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: cricket_db
+    environment:
+      POSTGRES_DB: cricket
+      POSTGRES_USER: cricket_user
+      POSTGRES_PASSWORD: cricket_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - cricket_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cricket_user -d cricket"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  cricket_pgdata:
