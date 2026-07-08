@@ -182,8 +182,15 @@ def add_topics_to_db(topics: list, vectorstore) -> dict:
     return {"added": added, "skipped": skipped, "failed": failed}
 
 def extract_topics_from_question(question: str, llm, history_text: str = "") -> list:
-    
-    # Include recent conversation so follow-up questions resolve correctly
+    """
+    Convert a user question into Wikipedia article titles to search for.
+
+    Handles nicknames, slang, abbreviations, and follow-up references.
+    Uses conversation history to resolve vague references like "him" or "it".
+
+    Returns empty list if no cricket topic can be identified —
+    this prevents fetching irrelevant Wikipedia articles.
+    """
     history_section = ""
     if history_text:
         history_section = f"""
@@ -208,6 +215,18 @@ STRICT RULES:
 - Generic words like "first season" or "history" alone are NOT valid topics
 - Always combine generic terms with the specific cricket subject
 
+Nickname mappings — always resolve these:
+- "little master" → "Sachin Tendulkar"
+- "master blaster" → "Sachin Tendulkar"
+- "god of cricket" → "Sachin Tendulkar"
+- "king of cricket" → "Virat Kohli"
+- "captain cool" → "MS Dhoni"
+- "thala" → "MS Dhoni"
+- "hitman" → "Rohit Sharma"
+- "boom boom" → "Shahid Afridi"
+- "sultan of swing" → "Wasim Akram"
+- "rawalpindi express" → "Shoaib Akhtar"
+
 Bad examples:
 "first season" → TOO VAGUE, return []
 "history" → TOO VAGUE, return []
@@ -219,8 +238,35 @@ Good examples:
 "what is a googly" → ["Googly (cricket)"]
 "fastest bowler ever" → ["Shoaib Akhtar", "Brett Lee"]
 "when did he retire?" (after discussing Sachin Tendulkar) → ["Sachin Tendulkar"]
-"which team did they beat in the final?" (after discussing 2024 T20 World Cup) → ["2024 ICC Men's T20 World Cup"]
-"tell me more about it" (after discussing Bodyline series) → ["Bodyline"]
+"who is the little master?" → ["Sachin Tendulkar"]
+"tell me about thala" → ["MS Dhoni"]
+"who is the hitman?" → ["Rohit Sharma"]
 
 Question: "{question}"
 JSON array:"""
+
+    try:
+        raw = llm.invoke(prompt)
+        response = raw.content if hasattr(raw, "content") else str(raw)
+
+        # Strip Qwen think block before JSON parsing
+        # Without this, json.loads() fails on the reasoning text
+        if "</think>" in response:
+            response = response.split("</think>", 1)[-1].strip()
+
+        # Extract JSON array from response
+        start = response.find("[")
+        end = response.rfind("]") + 1
+
+        if start != -1 and end > start:
+            topics = json.loads(response[start:end])
+            # Validate — must be a list of strings
+            if isinstance(topics, list):
+                valid = [t for t in topics if isinstance(t, str) and t.strip()]
+                print(f"  Extracted topics: {valid}")
+                return valid
+
+    except Exception as e:
+        print(f"  Topic extraction failed: {e}")
+
+    return []
