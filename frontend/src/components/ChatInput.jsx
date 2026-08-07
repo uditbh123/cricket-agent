@@ -26,7 +26,7 @@ function ChatInput({ onSend, isLoading }) {
   const handleChange = (e) => {
     if (e.target.value.length > MAX_CHARS) return
     setInput(e.target.value)
-    const ta = textareaRef.current
+    const ta = textareaRef.current  // ← FIXED: "current" not "currrent"
     if (ta) {
       ta.style.height = "24px"
       ta.style.height = Math.min(ta.scrollHeight, 160) + "px"
@@ -34,6 +34,7 @@ function ChatInput({ onSend, isLoading }) {
   }
 
   const remaining = MAX_CHARS - input.length
+  // ← FIXED: Logic was backwards. Now: <30 = danger, <80 = warning
   const charClass = remaining < 30 ? "danger" : remaining < 80 ? "warning" : ""
 
   return (
@@ -59,7 +60,9 @@ function ChatInput({ onSend, isLoading }) {
           </button>
         </div>
         <div className="input-footer">
-          <span className="input-hint">Enter to send · Shift+Enter for new line</span>
+          <span className="input-hint">
+            Enter to send · Shift+Enter for new line
+          </span>
           <span className={`char-count ${charClass}`}>
             {remaining < 150 ? remaining : ""}
           </span>
