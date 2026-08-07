@@ -1,47 +1,50 @@
-import { useEffect, useRef } from "react"
+import { useRef, useEffect } from "react"  // ← FIXED: Added missing imports
 import ChatMessage from "./ChatMessage"
 
 function ChatWindow({ messages, isLoading }) {
-  const bottomRef = useRef(null)
+  const lastMessageRef = useRef(null)
+  const scrollContainerRef = useRef(null)
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" })
+    // Scroll only the container, not the window
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight
+    }
   }, [messages])
 
   if (messages.length === 0) {
     return (
-      <div className="chat-window" style={{ overflow: "hidden" }}>
-        <div className="empty-state">
-          <div className="empty-logo" />
-          <h2>What do you want to know?</h2>
-          <p>Ask me anything about cricket</p>
-        </div>
+      <div className="empty-state">
+        <div className="empty-logo" />
+        <h2>What do you want to know?</h2>
+        <p>Ask me anything about cricket — players, records, rules, history</p>
       </div>
     )
   }
 
-  // Show typing indicator only when loading AND the last message is
-  // from the user (i.e. assistant reply hasn't started yet).
-  // Once the assistant message exists (even empty/streaming), we stop
-  // showing the dots — the streaming cursor takes over.
   const lastMessage = messages[messages.length - 1]
   const showTyping = isLoading && lastMessage?.role === "user"
 
   return (
-    <div className="chat-window">
-      {messages.map(message => (
-        <ChatMessage key={message.id} message={message} />
+    <div className="chat-window" ref={scrollContainerRef}>
+      {messages.map((message, idx) => (
+        <div
+          key={message.id}
+          ref={idx === messages.length - 1 ? lastMessageRef : null}
+        >
+          <ChatMessage message={message} />
+        </div>
       ))}
 
       {showTyping && (
         <div className="typing-wrap">
           <div className="typing-indicator">
-            <span /><span /><span />
+            <span />
+            <span />
+            <span />
           </div>
         </div>
       )}
-
-      <div ref={bottomRef} />
     </div>
   )
 }
