@@ -20,7 +20,6 @@ function ChatMessage({ message }) {
     )
   }
 
-  // Assistant message
   return (
     <div className="message-group assistant">
       <span className="message-label">Cricket Agent</span>
@@ -36,7 +35,6 @@ function ChatMessage({ message }) {
         </div>
       )}
 
-      {/* Actions only shown when streaming is done and no error */}
       {!message.isStreaming && !message.isError && (
         <>
           <div className="message-actions">
@@ -52,17 +50,37 @@ function ChatMessage({ message }) {
                 className="sources-toggle"
                 onClick={() => setShowSources(v => !v)}
               >
-                {showSources ? "Hide sources" : `${message.sources.length} sources`}
+                {showSources
+                  ? "Hide sources"
+                  : `${message.sources.length} sources`}
               </button>
             )}
           </div>
 
-          {showSources && (
+          {showSources && message.sources?.length > 0 && (
             <div className="sources-panel">
               <div className="sources-panel-header">Sources used</div>
               {message.sources.map((source, i) => (
                 <div key={i} className="source-item">
-                  {source.length > 200 ? source.slice(0, 200) + "…" : source}
+                  <div className="source-title">
+                    {source.url ? (
+                      <a
+                        href={source.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{ color: "#8ab4f8", textDecoration: "none" }}
+                      >
+                        {source.title || "Wikipedia"}
+                      </a>
+                    ) : (
+                      source.title || "Unknown source"
+                    )}
+                  </div>
+                  <div className="source-text" style={{ marginTop: 4, opacity: 0.8 }}>
+                    {source.text?.length > 200
+                      ? source.text.slice(0, 200) + "…"
+                      : source.text}
+                  </div>
                 </div>
               ))}
             </div>
