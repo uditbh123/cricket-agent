@@ -181,92 +181,70 @@ def add_topics_to_db(topics: list, vectorstore) -> dict:
 
     return {"added": added, "skipped": skipped, "failed": failed}
 
-def extract_topics_from_question(question: str, llm, history_text: str = "") -> list:
+def plan_query(question: str, llm, history_text: str = "") -> tuple[str, list]:
     """
-    Convert a user question into Wikipedia article titles to search for.
+    Turn the user's question into (standalone search query, Wikipedia topics).
 
-    Handles nicknames, slang, abbreviations, and follow-up references.
-    Uses conversation history to resolve vague references like "him" or "it".
+    One LLM call does both jobs. The query has abbreviations, nicknames and
+    references like "it" resolved from the conversation, so retrieval works
+    on follow-up questions too.
 
-    Returns empty list if no cricket topic can be identified —
-    this prevents fetching irrelevant Wikipedia articles.
+    Falls back to (question, []) if the reply isn't usable. API errors are
+    raised: if the LLM is down, no answer can be generated either.
     """
-    history_section = ""
-    if history_text:
-        history_section = f"""
-Recent conversation:
-{history_text}
+    history_section = f"Recent conversation:\n{history_text}\n" if history_text else ""
 
-Use the conversation above to understand what topic the user is referring to.
-For example if they said "Nepal Premier League" earlier and now ask 
-"who won the first season?" — search for "Nepal Premier League" not IPL.
-"""
+    prompt = f"""You prepare searches for a cricket question-answering system.
 
-    prompt = f"""You are a Wikipedia search assistant for cricket questions.
+Return ONLY a JSON object with two keys:
+- "query": the question rewritten as a standalone search query, under 20 words
+- "topics": 1-3 Wikipedia article titles that would contain the answer
 
-Your job: Convert the user's question into 1-3 Wikipedia article titles to search for.
-{history_section}
-STRICT RULES:
-- Return ONLY a valid JSON array of strings
-- Every topic MUST be cricket-related — players, teams, tournaments, rules, history
-- If you cannot identify a cricket topic, return an empty array []
-- Maximum 3 topics
-- Use proper Wikipedia-style titles
-- Generic words like "first season" or "history" alone are NOT valid topics
-- Always combine generic terms with the specific cricket subject
+Rules for "query":
+- Resolve "it", "they", "him", "this league" using the conversation
+- Expand abbreviations: NPL = Nepal Premier League, IPL = Indian Premier League,
+  PSL = Pakistan Super League, BBL = Big Bash League, CPL = Caribbean Premier League,
+  WTC = World Test Championship
+- Do NOT put the answer in the query, only what is being asked
 
-Nickname mappings — always resolve these:
-- "little master" → "Sachin Tendulkar"
-- "master blaster" → "Sachin Tendulkar"
-- "god of cricket" → "Sachin Tendulkar"
-- "king of cricket" → "Virat Kohli"
-- "captain cool" → "MS Dhoni"
-- "thala" → "MS Dhoni"
-- "hitman" → "Rohit Sharma"
-- "boom boom" → "Shahid Afridi"
-- "sultan of swing" → "Wasim Akram"
-- "rawalpindi express" → "Shoaib Akhtar"
+Rules for "topics":
+- Cricket only: players, teams, tournaments, rules, history, records
+- Use proper Wikipedia titles, never vague words like "history" or "first season"
+- Use [] if the question is not about cricket
 
-Bad examples:
-"first season" → TOO VAGUE, return []
-"history" → TOO VAGUE, return []
-"List of episodes" → NOT CRICKET, return []
+Nicknames:
+- "little master", "master blaster", "god of cricket" = Sachin Tendulkar
+- "king of cricket" = Virat Kohli
+- "captain cool", "thala" = MS Dhoni
+- "hitman" = Rohit Sharma
+- "boom boom" = Shahid Afridi
+- "sultan of swing" = Wasim Akram
+- "rawalpindi express" = Shoaib Akhtar
 
-Good examples:
-"who won the first season?" (after discussing NPL) → ["Nepal Premier League"]
-"how many teams are in it?" (after discussing IPL) → ["Indian Premier League"]
-"what is a googly" → ["Googly (cricket)"]
-"fastest bowler ever" → ["Shoaib Akhtar", "Brett Lee"]
-"when did he retire?" (after discussing Sachin Tendulkar) → ["Sachin Tendulkar"]
-"who is the little master?" → ["Sachin Tendulkar"]
-"tell me about thala" → ["MS Dhoni"]
-"who is the hitman?" → ["Rohit Sharma"]
+Examples:
+"who won the first season?" (after discussing NPL)
+{{"query": "Nepal Premier League first season winner", "topics": ["Nepal Premier League"]}}
+"what is a googly"
+{{"query": "googly bowling delivery in cricket", "topics": ["Googly"]}}
 
-Question: "{question}"
-JSON array:"""
+{history_section}Question: {question}
+JSON:"""
+
+    response = llm.invoke(prompt, max_tokens=150).content
 
     try:
-        raw = llm.invoke(prompt)
-        response = raw.content if hasattr(raw, "content") else str(raw)
+        plan = json.loads(response[response.index("{"):response.rindex("}") + 1])
+        query = plan.get("query")
+        topics = plan.get("topics")
+    except (ValueError, AttributeError):
+        print("  Could not read the search plan, using the original question")
+        return question, []
 
-        # Strip Qwen think block before JSON parsing
-        # Without this, json.loads() fails on the reasoning text
-        if "</think>" in response:
-            response = response.split("</think>", 1)[-1].strip()
+    if not isinstance(query, str) or not query.strip():
+        query = question
+    if not isinstance(topics, list):
+        topics = []
+    topics = [t for t in topics if isinstance(t, str) and t.strip()][:3]
 
-        # Extract JSON array from response
-        start = response.find("[")
-        end = response.rfind("]") + 1
-
-        if start != -1 and end > start:
-            topics = json.loads(response[start:end])
-            # Validate — must be a list of strings
-            if isinstance(topics, list):
-                valid = [t for t in topics if isinstance(t, str) and t.strip()]
-                print(f"  Extracted topics: {valid}")
-                return valid
-
-    except Exception as e:
-        print(f"  Topic extraction failed: {e}")
-
-    return []
+    print(f"  Search query: {query} | topics: {topics}")
+    return query, topics

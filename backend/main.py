@@ -8,7 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import List
-from agent import get_llm, hybrid_retrieve, ensure_knowledge, format_docs, rerank_docs, validate_context
+from agent import get_llm, hybrid_retrieve, ensure_knowledge, format_docs
+from knowledge_manager import plan_query
 import json
 
 # ── Create FastAPI app ───────────────────────────────────────
@@ -108,6 +109,37 @@ def build_retrieval_hint(history: List[Message]) -> str:
     return "\n".join(lines)
 
 
+# ── Helper: Answer Prompt ────────────────────────────────────
+def build_prompt(question: str, context: str, history_text: str = "") -> str:
+    """
+    Build the answer prompt: rules + conversation + retrieved text + question.
+
+    Rule 7 is what handles missing information. The LLM sees all of the
+    retrieved text here, so it is the best judge of whether it can answer.
+    """
+    return f"""You are a cricket expert assistant.
+
+STRICT RULES:
+1. Answer ONLY using facts from your knowledge base below
+2. NEVER mention "context", "Wikipedia", "sources" or "provided information"
+3. NEVER explain where your information comes from or does not come from
+4. NEVER say things like "based on the context" or "the context shows"
+5. NEVER invent statistics, names, dates, or facts not in the knowledge base
+6. Use conversation history to understand references like "this league", "him", "they", "it"
+7. If asked about something not in the knowledge base, say:
+   "I don't have information about that in my knowledge base."
+
+Previous conversation:
+{history_text}
+
+Knowledge base:
+{context}
+
+Current Question: {question}
+
+Answer:"""
+
+
 # ── Health Check ─────────────────────────────────────────────
 @app.get("/health")
 def health():
@@ -125,13 +157,12 @@ def ask_question(request: QuestionRequest):
     Core endpoint. Receives a cricket question + conversation history,
     runs the full RAG pipeline, and streams the answer token by token.
 
-    Pipeline:
+    Pipeline (2 LLM calls):
         1. Build history strings (full for LLM prompt, short for retrieval)
-        2. Dynamically fetch missing Wikipedia knowledge
-        3. Hybrid retrieval — vector search + BM25 keyword search
-        4. Rerank chunks by relevance using LLM
-        5. Validate context is sufficient to answer
-        6. Stream answer token by token (filtering Qwen reasoning blocks)
+        2. Plan the search — standalone query + Wikipedia topics (LLM call 1)
+        3. Fetch missing Wikipedia articles
+        4. Hybrid retrieval — vector search + BM25 keyword search
+        5. Stream the answer token by token (LLM call 2)
 
     Stream events (newline-delimited JSON):
         {"type": "sources", "data": [...]}   — retrieved chunks
@@ -153,153 +184,43 @@ def ask_question(request: QuestionRequest):
             # Lets the LLM resolve references like "this league", "him", "they".
             #
             # retrieval_hint — short structured snippet for retrieval.
-            # Used by ensure_knowledge() and hybrid_retrieve() to resolve
+            # Used by plan_query() to resolve
             # follow-up questions like "who won the first season of it?"
             # back to the correct topic (e.g. Nepal Premier League).
             history_text = build_history_text(request.history)
             retrieval_hint = build_retrieval_hint(request.history)
 
-            # ── Step 2: Dynamic knowledge fetching ───────────
-            # If the question mentions something not in our DB,
-            # this fetches the Wikipedia article and stores it permanently.
-            # Uses retrieval_hint so follow-up questions fetch the right topic.
-            # Fault-tolerant — if Wikipedia is slow or down, we still
-            # attempt to answer from existing knowledge.
-            ensure_knowledge(request.question, retrieval_hint)
+            # ── Step 2: Plan the search ───────────────────────
+            # "who won it?" → "Nepal Premier League winner"
+            search_query, topics = plan_query(request.question, llm, retrieval_hint)
 
-            # ── Step 3: Hybrid retrieval ──────────────────────
-            # Combines two complementary search strategies:
-            #
-            # Vector search (ChromaDB): semantic similarity
-            #   "little master" → finds Sachin Tendulkar chunks
-            #   "fastest bowler" → finds Shoaib Akhtar chunks
-            #
-            # BM25: exact keyword matching
-            #   "Muralitharan 800 wickets" → finds chunks with those exact words
-            #
-            # Returns up to 12 unique chunks combined from both.
-            docs = hybrid_retrieve(request.question, retrieval_hint)
+            # ── Step 3: Dynamic knowledge fetching ───────────
+            # Fetches and permanently stores articles we don't have yet.
+            # If this fails we still answer from existing knowledge.
+            try:
+                ensure_knowledge(topics)
+            except Exception as e:
+                print(f"Knowledge fetch failed, using existing DB: {e}")
 
-            # ── Step 4: Reranking ─────────────────────────────
-            # LLM reads all 12 chunks and picks the 8 most relevant.
-            # Fixes cases where the embedding model retrieves wrong chunks.
-            # Example: asking "most Test wickets" without reranking might
-            # return Terry Alderman chunks instead of Muralitharan chunks.
-            # Adds ~0.5s latency but dramatically improves answer accuracy.
-            docs = rerank_docs(request.question, docs)
-
-            # Format chunks into a single context string.
-            # format_docs also deduplicates — hybrid search often returns
-            # the same chunk from both vector and BM25 searches.
-            sources = [doc.page_content for doc in docs]
+            # ── Step 4: Hybrid retrieval ──────────────────────
+            docs = hybrid_retrieve(search_query)
             context = format_docs(docs)
 
             # Send sources to frontend so user can inspect retrieved chunks.
+            sources = [
+                {
+                    "title": doc.metadata.get("title"),
+                    "url": doc.metadata.get("url"),
+                    "text": doc.page_content,
+                }
+                for doc in docs
+            ]
             yield json.dumps({"type": "sources", "data": sources}) + "\n"
 
-            # ── Step 5: Validation Node ───────────────────────
-            # Key hallucination prevention step.
-            # LLM checks: "Is this context actually sufficient to answer?"
-            #
-            # HIGH / MEDIUM → proceed to generate answer
-            # LOW → return honest "I don't know" response
-            #
-            # Without this: LLM confidently hallucinates from irrelevant chunks.
-            # With this: LLM honestly admits when context is insufficient.
-            validation = validate_context(request.question, context)
-
-            if not validation["is_sufficient"]:
-                print(f"Validation FAILED: {validation['reason']}")
-                yield json.dumps({
-                    "type": "token",
-                    "data": "I don't have enough verified information in my knowledge base to answer that accurately. Try asking about a specific player, tournament, or cricket rule — I might know more about that."
-                }) + "\n"
-                yield json.dumps({"type": "done"}) + "\n"
-                return
-
-            print(f"Validation PASSED: {validation['confidence']}")
-
-            # ── Step 6: Build prompt ──────────────────────────
-            # Prompt structure:
-            #   [strict rules] + [conversation history] + [context] + [question]
-            #
-            # history_text lets the LLM resolve pronouns and vague references.
-            # We call it "Knowledge base" not "Wikipedia context" so the LLM
-            # doesn't leak phrases like "based on Wikipedia..." into answers.
-            prompt_text = f"""You are a cricket expert assistant.
-
-STRICT RULES:
-1. Answer ONLY using facts from your knowledge base below
-2. NEVER mention "context", "Wikipedia", "sources" or "provided information"
-3. NEVER explain where your information comes from or does not come from
-4. NEVER say things like "based on the context" or "the context shows"
-5. NEVER invent statistics, names, dates, or facts not in the knowledge base
-6. Use conversation history to understand references like "this league", "him", "they", "it"
-7. If asked about something not in the knowledge base, say:
-   "I don't have information about that in my knowledge base."
-
-Previous conversation:
-{history_text}
-
-Knowledge base:
-{context}
-
-Current Question: {request.question}
-
-Answer:"""
-
-            # ── Step 7: Stream answer (with Qwen think-block filter) ──
-            # Qwen 3.6 is a reasoning model. Before answering, it thinks
-            # out loud inside <think>...</think> tags. This internal reasoning
-            # is useful for accuracy but must never be shown to users.
-            #
-            # Strategy:
-            # - Buffer all tokens until </think> is detected
-            # - Once </think> appears, stream only what comes after it
-            # - If no <think> block at all (model skipped reasoning),
-            #   flush the buffer after 50 chars and stream normally
-            #
-            # This means the first few tokens are slightly delayed
-            # (buffered during thinking) but the final answer streams
-            # normally token by token.
-
-            buffer = ""         # accumulates tokens during think block
-            in_think_block = False
-            think_done = False  # True once we've passed </think>
-
-            for chunk in llm.stream(prompt_text):
-                token = chunk.content if hasattr(chunk, "content") else str(chunk)
-                if not token:
-                    continue
-
-                if not think_done:
-                    buffer += token
-
-                    # Detect opening of think block
-                    if "<think>" in buffer:
-                        in_think_block = True
-
-                    # Detect closing of think block
-                    if "</think>" in buffer:
-                        in_think_block = False
-                        think_done = True
-                        # Split on </think> and take everything after it
-                        # lstrip removes leading newlines Qwen adds after thinking
-                        after_think = buffer.split("</think>", 1)[-1].lstrip("\n")
-                        if after_think:
-                            yield json.dumps({"type": "token", "data": after_think}) + "\n"
-                        continue
-
-                    # Model skipped reasoning entirely — no <think> tag found
-                    # after buffering 50 chars. Flush buffer and stream normally.
-                    if not in_think_block and len(buffer) > 50 and "<think>" not in buffer:
-                        think_done = True
-                        yield json.dumps({"type": "token", "data": buffer}) + "\n"
-
-                    continue
-
-                # Think block is done — stream every subsequent token immediately
-                yield json.dumps({"type": "token", "data": token}) + "\n"
+            # ── Step 5: Stream answer ─────────────────────────
+            for chunk in llm.stream(build_prompt(request.question, context, history_text)):
+                if chunk.content:
+                    yield json.dumps({"type": "token", "data": chunk.content}) + "\n"
 
             # Signal to frontend that streaming is complete.
             yield json.dumps({"type": "done"}) + "\n"
@@ -309,9 +230,12 @@ Answer:"""
             # Never crash silently — always send an error to the frontend
             # so the user sees something instead of a frozen spinner.
             print(f"Error in stream_response: {e}")
+            message = "Something went wrong on the server. Please try again."
+            if getattr(e, "status_code", None) == 429:
+                message = "The AI service's usage limit has been reached. Please wait a while and try again."
             yield json.dumps({
                 "type": "token",
-                "data": "Something went wrong on the server. Please try again."
+                "data": message
             }) + "\n"
             yield json.dumps({"type": "done"}) + "\n"
 
